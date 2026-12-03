@@ -1,0 +1,294 @@
+# /// script
+# requires-python = ">=3.12,<3.13"
+# dependencies = [
+#   "napari[pyqt6]==0.6.6",
+#   "napari-animation==0.0.10",
+#   "numpy==2.2.6",
+#   "pandas==2.3.3",
+#   "tifffile==2025.12.20",
+#   "scipy==1.18.1",
+#   "dask[array]==2026.8.0",
+#   "imageio==2.37.4",
+#   "imageio-ffmpeg==0.6.0",
+#   "pillow==12.3.0",
+#   "qtpy==2.4.3",
+# ]
+# [tool.uv]
+# exclude-newer = "2026-09-10T23:59:59Z"
+# ///
+"""Export a smooth camera tour and a fixed-view acquired-time movie.
+
+Run from any directory (keep this script inside the full workshop checkout)::
+
+    uv run --locked /path/to/napari-workshop/notebooks/02_optional_animation.py
+
+For a quick preview, add ``--steps 4 --frames 3``. Use ``--help`` for options.
+If the teaching data are missing, run the repository's scripts/download_data.py
+with ``uv run`` and ``--dataset teaching`` first.
+
+Outputs go to a fresh outputs/animation-* directory: rotation.mp4, native
+camera-frames/*.png, acquired-time/time-series.mp4, endpoint PNGs, and JSON
+provenance. Both movies are 640 x 480, aspect-preserving H.264. The camera tour
+holds acquisition frame 10 (zero-based), eases between four views, and fades
+DNA to reveal mitochondria and tracks. The second movie restores both channels
+and advances acquired frames with a fixed camera. A bottom-right timestamp shows
+elapsed acquisition time, with frame zero at 0 s. ``--time-interval`` sets seconds
+per acquired frame (default: 1 s, an assumed interval rather than calibration
+from the dataset). Playback fps is independent of this interval.
+
+The adjacent .py.lock pins transitive dependencies and distribution hashes;
+``uv lock --script <this-file>`` deliberately refreshes it. Runs record input
+hashes, local helper hashes, installed versions, and view settings. Use the same
+checkout, data, Python patch version, and graphics environment when comparing
+runs: Qt/OpenGL output is not guaranteed bit-identical across GPUs or displays.
+A working desktop/OpenGL session is required; the viewer closes after export.
+"""
+
+import argparse
+import importlib.metadata
+import json
+import math
+import os
+import platform
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import cast
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def main() -> None:
+    """Parse command-line options and export both notebook animations.
+
+    This script entry point composes the workshop's data, rendering, and checksum
+    helpers. It owns and closes the viewer, and never replaces existing outputs.
+
+    Returns
+    -------
+    None
+        Movies and provenance are written to the selected output directory.
+
+    Raises
+    ------
+    SystemExit
+        If arguments, the checkout, or dataset checksums are invalid.
+    RuntimeError
+        If the encoded camera movie fails frame-count, size, or fps validation.
+    OSError
+        If inputs cannot be read or outputs cannot be written.
+
+    See Also
+    --------
+    napari_workshop.render.create_scene : Owns scene construction and data loading.
+    napari_workshop.render.export_time_series : Exports acquired frames.
+
+    Notes
+    -----
+    Requires Qt/OpenGL on the main thread. Partial files remain after a failed
+    export for inspection. The next run must use a fresh output directory.
+
+    Examples
+    --------
+    Run ``uv run --locked notebooks/02_optional_animation.py --steps 4 --frames 3``
+    from the workshop root for a short real-data preview.
+    """
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--data", type=Path, default=ROOT / "data/teaching")
+    parser.add_argument("--output", type=Path, help="New output directory; never overwritten")
+    parser.add_argument("--frame", type=int, default=10, help="Acquired frame for the camera tour")
+    parser.add_argument(
+        "--steps", type=int, default=40, help="Frames per camera transition (3 transitions)"
+    )
+    parser.add_argument("--frames", type=int, help="Export only the first N acquired frames")
+    parser.add_argument("--camera-fps", type=float, default=20, help="Camera movie playback fps")
+    parser.add_argument(
+        "--time-fps", type=float, default=5, help="Acquired-time movie playback fps"
+    )
+    parser.add_argument(
+        "--time-interval",
+        type=float,
+        default=1.0,
+        help="Seconds per acquired frame for timestamps (default: 1; frame zero is 0 s)",
+    )
+    args = parser.parse_args()
+    if args.steps < 1 or (args.frames is not None and args.frames < 1):
+        parser.error("--steps and --frames must be positive")
+    if any(not math.isfinite(fps) or fps <= 0 for fps in (args.camera_fps, args.time_fps)):
+        parser.error("Playback fps must be finite and positive")
+    if not math.isfinite(args.time_interval) or args.time_interval <= 0:
+        parser.error("--time-interval must be finite and positive")
+    if not (ROOT / "src/napari_workshop/render.py").is_file():
+        parser.error("Keep this script in the notebooks directory of the full workshop checkout")
+    args.data = args.data.expanduser().resolve()
+    if not (args.data / "metadata.json").is_file():
+        parser.error(f"Missing {args.data / 'metadata.json'}; download the teaching data first")
+    output = (
+        (
+            args.output
+            or ROOT
+            / "outputs"
+            / datetime.now(timezone.utc).strftime("animation-%Y%m%dT%H%M%S-%fZ")
+        )
+        .expanduser()
+        .resolve()
+    )
+    if output.exists():
+        parser.error(f"Output already exists: {output}. Choose a new --output directory")
+
+    # Select the pinned Qt backend before importing napari/qtpy.
+    os.environ["QT_API"] = "pyqt6"
+    sys.path.insert(0, str(ROOT / "src"))
+    import imageio.v2 as imageio
+    import imageio_ffmpeg
+    from imageio.plugins.ffmpeg import FfmpegFormat
+    from napari.components.overlays import TextOverlay
+    from napari.layers import Tracks
+    from napari_animation import Animation
+    from napari_animation.easing import Easing
+    from qtpy.QtWidgets import QApplication
+
+    from napari_workshop.data import image_path
+    from napari_workshop.download import checksum, verified
+    from napari_workshop.render import create_scene, export_time_series, fit_frame
+
+    metadata = json.loads((args.data / "metadata.json").read_text())
+    timepoints = metadata["timepoints"]
+    if args.frame not in timepoints:
+        parser.error(f"--frame must be one of the acquired frames: {timepoints}")
+    if args.frames is not None and args.frames > len(timepoints):
+        parser.error(f"--frames exceeds the {len(timepoints)} available frames")
+    print("Checking dataset integrity...", flush=True)
+    for spec in metadata.get("files", []):
+        path = (args.data / spec["name"]).resolve()
+        if not path.is_relative_to(args.data) or not verified(path, spec):
+            parser.error(f"Dataset checksum/size mismatch or unsafe path: {spec['name']}")
+    inputs = [args.data / name for name in ("metadata.json", "detections.csv", "tracks.csv")]
+    inputs += [image_path(args.data, channel, t) for channel in (0, 1) for t in timepoints]
+    source_files = [Path(__file__).resolve(), Path(__file__).with_suffix(".py.lock")]
+    source_files += sorted((ROOT / "src/napari_workshop").glob("*.py"))
+    report = {
+        "status": "started",
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "arguments": {
+            key: str(value) if isinstance(value, Path) else value
+            for key, value in vars(args).items()
+        },
+        "output": str(output),
+        "python": sys.version,
+        "platform": platform.platform(),
+        "packages": dict(
+            sorted((d.metadata["Name"], d.version) for d in importlib.metadata.distributions())
+        ),
+        "ffmpeg_version": imageio_ffmpeg.get_ffmpeg_version(),
+        "input_sha256": {str(p.relative_to(args.data)): checksum(p, "sha256") for p in inputs},
+        "source_sha256": {
+            str(p.relative_to(ROOT)): checksum(p, "sha256") for p in source_files if p.is_file()
+        },
+        "dataset_metadata": metadata,
+        "movie_size_wh": [640, 480],
+        "easing": "SINE",
+        "coordinate_note": "Source voxels; playback fps does not specify acquisition timing",
+        "timestamp": {
+            "interval_seconds": args.time_interval,
+            "origin_frame": 0,
+            "position": "bottom_right",
+            "interval_source": "CLI argument; defaults to an assumed 1 second",
+        },
+    }
+    output.mkdir(parents=True, exist_ok=False)
+    report_path = output / "run.json"
+    report_path.write_text(json.dumps(report, indent=2) + "\n")
+    viewer, _ = create_scene(args.data)
+    try:
+        viewer.theme = "dark"
+        viewer.window.resize(1100, 850)
+        viewer.text_overlay.position = "top_left"
+        viewer.text_overlay.font_size = 15
+        viewer.text_overlay.color = "white"
+        timestamp = TextOverlay(position="bottom_right", visible=True, font_size=18, color="white")
+        # napari 0.6.6 exposes additional canvas overlays through this registry.
+        # Keep the timestamp separate: export_time_series updates the main text.
+        viewer._overlays["acquisition_timestamp"] = timestamp
+
+        def update_timestamp(event: object = None) -> None:
+            """Keep elapsed acquisition time synchronized with the displayed frame."""
+            elapsed = viewer.dims.current_step[0] * args.time_interval
+            timestamp.text = f"t = {elapsed:.2f} s"
+
+        viewer.dims.events.current_step.connect(update_timestamp)
+        update_timestamp()
+        tracks = cast(Tracks, viewer.layers["Tracks"])
+        tracks.tail_width = 2.5
+        tracks.tail_length = 7
+        viewer.dims.set_current_step(0, args.frame)
+        viewer.camera.angles = (0, 0, 90)
+        QApplication.processEvents()
+        viewer.reset_view()
+        viewer.camera.zoom *= 0.85  # Leave breathing room for the oblique views.
+        viewer.text_overlay.text = (
+            f"CAMERA TOUR | acquired frame {args.frame}\n"
+            "DNA: green (fading) | mitochondria: magenta\n"
+            "Tracks: supplied associations | source voxels"
+        )
+        animation = Animation(viewer)
+        keyframes = [
+            ((0, 0, 90), 1.0),
+            ((15, 10, 100), 0.65),
+            ((25, 15, 110), 0.0),
+            ((0, 0, 90), 1.0),
+        ]
+        for angles, opacity in keyframes:
+            viewer.camera.angles = angles
+            viewer.layers["DNA"].opacity = opacity
+            animation.capture_keyframe(steps=args.steps, ease=Easing.SINE)
+        report["camera_keyframes"] = [
+            {"angles": angles, "dna_opacity": opacity} for angles, opacity in keyframes
+        ]
+        report["camera_center"] = list(viewer.camera.center)
+        report["camera_zoom"] = viewer.camera.zoom
+        print(f"Rendering camera tour into {output} ...", flush=True)
+        animation.animate(str(output / "camera-frames"), canvas_only=True)
+        pngs = sorted((output / "camera-frames").glob("*.png"))
+        movie = output / "rotation.mp4"
+        writer = imageio.get_writer(
+            movie,
+            fps=args.camera_fps,
+            codec="libx264",
+            quality=8,
+            pixelformat="yuv420p",
+            macro_block_size=16,
+        )
+        with writer:
+            for path in pngs:
+                writer.append_data(fit_frame(imageio.imread(path)))
+        reader = cast(FfmpegFormat.Reader, imageio.get_reader(movie))
+        with reader:
+            count, info = reader.count_frames(), reader.get_meta_data()
+            if (
+                count != 3 * args.steps + 1
+                or tuple(info["size"]) != (640, 480)
+                or not math.isclose(info["fps"], args.camera_fps, rel_tol=0.01, abs_tol=0.01)
+            ):
+                raise RuntimeError(
+                    "Camera movie failed frame-count, dimensions, or fps validation"
+                )
+        report["camera_movie"] = {"frames": count, "fps": info["fps"], "size_wh": info["size"]}
+        viewer.layers["DNA"].opacity = 1.0
+        viewer.camera.angles = (15, 20, 100)
+        print("Rendering acquired frames with a fixed camera...", flush=True)
+        acquired = export_time_series(
+            viewer, output / "acquired-time", timepoints[: args.frames], fps=args.time_fps
+        )
+        report["acquired_time"] = json.loads((acquired.parent / "export.json").read_text())
+        report["status"] = "complete"
+    finally:
+        report_path.write_text(json.dumps(report, indent=2) + "\n")
+        viewer.close()
+    print(f"Verified movies and provenance saved in: {output}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
